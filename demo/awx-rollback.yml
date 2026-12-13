@@ -1,0 +1,16 @@
+---
+- name: Run approved deployment rollback
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Submit the rollback plan to the staging runner
+      ansible.builtin.uri:
+        url: "{{ lookup('ansible.builtin.env', 'RUNNER_URL') }}/runbooks/rollback"
+        method: POST
+        body_format: json
+        body: "{{ rollback_plan }}"
+        headers:
+          Authorization: "Bearer {{ lookup('ansible.builtin.env', 'RUNNER_TOKEN') }}"
+        status_code: 200
+      no_log: true

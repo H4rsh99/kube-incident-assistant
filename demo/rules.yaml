@@ -1,0 +1,8 @@
+groups:
+  - name: incident-assistant
+    rules:
+      - alert: DeploymentUnavailable
+        expr: max by (namespace, deployment) (kube_deployment_status_replicas_unavailable{namespace="incident-demo",deployment="web"}) > 0
+        for: 1m
+        labels:
+          cluster: kind
