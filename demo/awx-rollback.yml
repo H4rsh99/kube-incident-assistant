@@ -4,7 +4,7 @@
   connection: local
   gather_facts: false
   tasks:
-    - name: Submit the rollback plan to the staging runner
+    - name: Submit the rollback plan to the non-production runner
       ansible.builtin.uri:
         url: "{{ lookup('ansible.builtin.env', 'RUNNER_URL') }}/runbooks/rollback"
         method: POST

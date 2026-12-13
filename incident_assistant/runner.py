@@ -5,12 +5,12 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException
 
 from .api import authorized, http_client
-from .domain import Rollback
+from .domain import Rollback, require_execution_environment
 from .kube import Kubernetes
 
 
 def create_runner(kube: Kubernetes, token: str, namespace: str, deployment: str, known_good: int, lifespan=None):
-    app = FastAPI(title="Staging runbooks", lifespan=lifespan)
+    app = FastAPI(title="Non-production runbooks", lifespan=lifespan)
 
     @app.post("/runbooks/rollback", dependencies=[Depends(authorized(token))])
     def rollback(plan: Rollback):
@@ -32,6 +32,7 @@ def from_env() -> FastAPI:
     from pathlib import Path
 
     env = os.environ
+    require_execution_environment(env.get("INCIDENT_ENVIRONMENT", ""))
     stack = ExitStack()
 
     @asynccontextmanager

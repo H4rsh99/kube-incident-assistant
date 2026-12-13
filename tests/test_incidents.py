@@ -1,17 +1,19 @@
 import copy
 import json
+import os
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 
 import httpx
 from fastapi.testclient import TestClient
 
-from incident_assistant.api import create_app
+from incident_assistant.api import create_app, from_env as assistant_from_env
 from incident_assistant.domain import Labels, Rollback
 from incident_assistant.integrations import Model, Prometheus, Runbooks
 from incident_assistant.kube import REVISION, Kubernetes
-from incident_assistant.runner import create_runner
+from incident_assistant.runner import create_runner, from_env as runner_from_env
 from incident_assistant.service import IncidentService
 from incident_assistant.store import Store
 
@@ -201,3 +203,39 @@ class IncidentTests(unittest.TestCase):
         self.assertEqual(Runbooks(client, 4).rollback(plan, jobs.append), 3)
         self.assertEqual(jobs, [27])
         self.assertEqual(paths, ["/api/v2/job_templates/4/launch/", "/api/v2/jobs/27/"])
+
+
+class ExecutionEnvironmentTests(unittest.TestCase):
+    def test_execute_and_runner_reject_missing_or_unsupported_environment(self):
+        for environment in (None, "production", "prod", "staging"):
+            settings = {"RUN_MODE": "execute"}
+            if environment is not None:
+                settings["INCIDENT_ENVIRONMENT"] = environment
+            for factory in (assistant_from_env, runner_from_env):
+                with self.subTest(environment=environment, factory=factory.__module__):
+                    with patch.dict(os.environ, settings, clear=True):
+                        with self.assertRaisesRegex(ValueError, "INCIDENT_ENVIRONMENT"):
+                            factory()
+
+    def test_both_services_start_with_explicit_nonproduction_environment(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        settings = {
+            "INCIDENT_DB": f"{folder}/incidents.sqlite3",
+            "INCIDENT_CLUSTER": "kind",
+            "INCIDENT_NAMESPACE": "incident-demo",
+            "INCIDENT_DEPLOYMENT": "web",
+            "INCIDENT_TOKEN": "incident-token",
+            "KUBE_URL": "http://127.0.0.1:8001",
+            "PROMETHEUS_URL": "http://127.0.0.1:9090",
+            "RUN_MODE": "execute",
+            "RUNBOOK_URL": "http://127.0.0.1:8002",
+            "RUNBOOK_TOKEN": "runner-token",
+            "KNOWN_GOOD_REVISION": "1",
+        }
+        for environment in ("dev", "qa", "test"):
+            with self.subTest(environment=environment):
+                with patch.dict(os.environ, {**settings, "INCIDENT_ENVIRONMENT": environment}, clear=True):
+                    with TestClient(assistant_from_env()) as app:
+                        self.assertEqual(app.get("/healthz").status_code, 200)
+                    with TestClient(runner_from_env()) as runner:
+                        self.assertEqual(runner.get("/openapi.json").status_code, 200)

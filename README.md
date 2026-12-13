@@ -1,8 +1,8 @@
 # Kubernetes Incident Assistant
 
-A Python service for investigating unavailable Kubernetes Deployments. It receives an Alertmanager webhook, collects Deployment and ReplicaSet state, checks pod crashes and warning events, and queries Prometheus. It can ask a language model for a short diagnosis and submit an approved rollback to a REST runner or AWX.
+A Python service for investigating unavailable Kubernetes Deployments in development, QA, and test clusters. It receives an Alertmanager webhook, collects Deployment and ReplicaSet state, checks pod crashes and warning events, and queries Prometheus. It can ask a language model for a short diagnosis and submit an approved rollback to a REST runner or AWX.
 
-The service starts in shadow mode. It records the candidate action and the evidence in SQLite. Execution mode allows one attempt per Deployment UID and failed revision. The runner guards the patch with a Kubernetes resource version check. The service confirms recovery only after the expected Deployment generation is ready and Prometheus reports zero unavailable replicas.
+Run this project with isolated non-production Kubernetes, Prometheus, and AWX credentials. The service starts in shadow mode. It records the candidate action and the evidence in SQLite. Execution mode requires `INCIDENT_ENVIRONMENT=dev`, `qa`, or `test` on both the assistant and runner, and allows one attempt per Deployment UID and failed revision. The runner guards the patch with a Kubernetes resource version check. The service confirms recovery only after the expected Deployment generation is ready and Prometheus reports zero unavailable replicas.
 
 ## Run the tests
 
@@ -13,7 +13,7 @@ python -m pip install -e .
 python -m unittest discover -s tests -v
 ```
 
-The tests use in-process FastAPI apps and simulated Kubernetes, Prometheus, AWX, and model responses. They cover recovery, alert replay, concurrent rollback claims, shadow mode, missing metrics, out-of-memory crashes, stale plans, invalid model output, and AWX job polling.
+The tests use in-process FastAPI apps and simulated Kubernetes, Prometheus, AWX, and model responses. They cover recovery, alert replay, concurrent rollback claims, shadow mode, missing metrics, out-of-memory crashes, stale plans, invalid model output, AWX job polling, and rejection of missing or unsupported execution environments.
 
 ## Try it on a local cluster
 
@@ -57,6 +57,7 @@ Read the incident from the URL printed by the script using `curl -H "Authorizati
 Start the runner in a new terminal with the same target settings and a separate bearer token. The local proxy in this example uses your kubectl credentials. For deployment, use the accounts in `demo/rbac.yaml` with separate Kubernetes credentials for the assistant and the runner.
 
 ```sh
+export INCIDENT_ENVIRONMENT=test
 export RUNBOOK_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 uvicorn incident_assistant.runner:from_env --factory --port 8002
 ```
@@ -64,13 +65,13 @@ uvicorn incident_assistant.runner:from_env --factory --port 8002
 Restart the assistant with the same `RUNBOOK_TOKEN` and these extra settings:
 
 ```sh
-export RUN_MODE=execute RUNBOOK_URL=http://127.0.0.1:8002
+export INCIDENT_ENVIRONMENT=test RUN_MODE=execute RUNBOOK_URL=http://127.0.0.1:8002
 uvicorn incident_assistant.api:from_env --factory
 ```
 
 Then send a fresh alert with `python demo/send_alert.py /tmp/incident-demo-execute`. Check the incident status and run `kubectl -n incident-demo rollout status deployment/web`. Send the same alert again to see the duplicate response. To repeat the demo after recovery, first confirm the current healthy revision and update the baseline on both services.
 
-For AWX, configure a job template with `demo/awx-rollback.yml`. Enable variable prompts so the template accepts `rollback_plan`, and inject `RUNNER_URL` and `RUNNER_TOKEN` through the template credential. Point `RUNBOOK_URL` at AWX, set `AWX_TEMPLATE_ID`, and give the assistant an AWX token permitted to launch that template and read its jobs. The runner still checks the target and the deployment revision before it applies a patch.
+For AWX, configure a job template with `demo/awx-rollback.yml`. Use a job template scoped to the non-production runner. Enable variable prompts so the template accepts `rollback_plan`, and inject `RUNNER_URL` and `RUNNER_TOKEN` through the template credential. Point `RUNBOOK_URL` at AWX, set `AWX_TEMPLATE_ID`, and give the assistant an AWX token permitted to launch that template and read its jobs. The runner still checks the target and the deployment revision before it applies a patch.
 
 ## Configuration and behavior
 
@@ -83,9 +84,10 @@ For AWX, configure a job template with `demo/awx-rollback.yml`. Enable variable 
 | `KUBE_URL`, `KUBE_TOKEN_FILE`, `KUBE_CA_FILE` | Kubernetes API endpoint, token file, and custom CA file |
 | `PROMETHEUS_URL` | Prometheus endpoint for the same cluster |
 | `LLM_MODEL`, `LLM_API_KEY`, `LLM_URL` | Optional Chat Completions model, token, and base URL. The local diagnostic runs when the model is unset. |
+| `INCIDENT_ENVIRONMENT` | Required for rollback execution and runner startup. Accepted values are `dev`, `qa`, and `test`. |
 | `RUN_MODE`, `RUNBOOK_URL`, `RUNBOOK_TOKEN`, `RUNBOOK_CA_FILE` | Execution mode and REST client configuration |
 | `AWX_TEMPLATE_ID` | Optional AWX template for the rollback |
 
 The rollback policy requires a current, observed rollout with unavailable replicas in Prometheus, a current ReplicaSet that predates the alert, and a restarting container in `CrashLoopBackOff`. An out-of-memory termination, missing metric, paused rollout, or missing baseline sends the incident to review. When configured, the model receives a bounded summary of rollout data, pod reasons, metrics, and event reasons. It can suggest the approved rollback. The service builds the action arguments from Kubernetes and configuration.
 
-Use HTTPS for remote token-bearing endpoints. The assistant holds read permissions on Kubernetes. The runner holds patch permission only for the approved Deployment. Set both to the same baseline and keep the SQLite database on persistent storage. Background processing is in-process. After a restart or an ambiguous API result, inspect the incident and reconcile the existing rollback before initiating another action.
+The environment setting checks local configuration. Use separate credentials and Kubernetes RBAC to enforce the cluster boundary. Use HTTPS for remote token-bearing endpoints. The assistant holds read permissions on Kubernetes. The runner holds patch permission only for the approved Deployment. Set both to the same baseline and keep the SQLite database on persistent storage. Background processing is in-process. After a restart or an ambiguous API result, inspect the incident and reconcile the existing rollback before initiating another action.

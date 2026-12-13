@@ -7,6 +7,12 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 
 Name = Annotated[str, StringConstraints(pattern=r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")]
 ROLLBACK = "rollback-deployment"
+EXECUTION_ENVIRONMENTS = frozenset({"dev", "qa", "test"})
+
+
+def require_execution_environment(environment: str) -> None:
+    if environment not in EXECUTION_ENVIRONMENTS:
+        raise ValueError("Rollback execution requires INCIDENT_ENVIRONMENT=dev, qa, or test")
 
 
 class Labels(BaseModel):

@@ -8,7 +8,7 @@ from typing import Annotated
 import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
 
-from .domain import Labels, Webhook
+from .domain import Labels, Webhook, require_execution_environment
 from .integrations import Model, Prometheus, Runbooks
 from .kube import Kubernetes
 from .service import ALERT, IncidentService
@@ -68,6 +68,11 @@ def http_client(stack: ExitStack, url: str, token: str = "", ca_file: str = "") 
 
 def from_env() -> FastAPI:
     env = os.environ
+    mode = env.get("RUN_MODE", "shadow")
+    if mode == "execute":
+        require_execution_environment(env.get("INCIDENT_ENVIRONMENT", ""))
+    elif mode != "shadow":
+        raise ValueError("RUN_MODE must be shadow or execute")
     target = Labels(
         alertname=ALERT, cluster=env["INCIDENT_CLUSTER"],
         namespace=env["INCIDENT_NAMESPACE"], deployment=env["INCIDENT_DEPLOYMENT"],
@@ -90,15 +95,13 @@ def from_env() -> FastAPI:
             )
             model = Model(model_client, env["LLM_MODEL"])
         runbooks = None
-        if env.get("RUN_MODE", "shadow") == "execute":
+        if mode == "execute":
             template = env.get("AWX_TEMPLATE_ID")
             template_id = int(template) if template else None
             if template_id is not None and template_id < 1:
                 raise ValueError("AWX_TEMPLATE_ID must be positive")
             client = http_client(stack, env["RUNBOOK_URL"], env["RUNBOOK_TOKEN"], env.get("RUNBOOK_CA_FILE", ""))
             runbooks = Runbooks(client, template_id)
-        elif env.get("RUN_MODE", "shadow") != "shadow":
-            raise ValueError("RUN_MODE must be shadow or execute")
         known_good = int(env["KNOWN_GOOD_REVISION"])
         if known_good < 1:
             raise ValueError("KNOWN_GOOD_REVISION must be positive")
