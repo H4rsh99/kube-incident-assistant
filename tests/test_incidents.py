@@ -32,6 +32,8 @@ class Cluster:
         self.unavailable = 1
         self.recovered = True
         self.cause = "Error"
+        self.revisions = (1, 2)
+        self.unavailable_after_patch = 0
         self.deploy = {
             "metadata": {"uid": "deploy-uid", "generation": 2, "resourceVersion": "53",
                          "annotations": {REVISION: "2"}},
@@ -52,7 +54,7 @@ class Cluster:
             self.deploy["metadata"]["generation"] = 3
             self.deploy["spec"]["template"] = patch[2]["value"]
             if self.recovered:
-                self.unavailable = 0
+                self.unavailable = self.unavailable_after_patch
                 self.deploy["status"] = {
                     "observedGeneration": 3, "replicas": 1, "updatedReplicas": 1,
                     "readyReplicas": 1, "availableReplicas": 1,
@@ -67,6 +69,7 @@ class Cluster:
                               "ownerReferences": [{"uid": "deploy-uid", "controller": True}]},
                  "spec": {"template": pod_template}}
                 for rev, pod_template in [(1, template("web:stable")), (2, active)]
+                if rev in self.revisions
             ]})
         if resource == "pods":
             owned_pod = {
@@ -106,9 +109,12 @@ class IncidentTests(unittest.TestCase):
         self.runner.headers.update(RUNNER_AUTH)
         self.app = self.enterContext(TestClient(create_app(self.service, TARGET, "webhook-token")))
 
-    def send(self, fingerprint="abc", labels=TARGET, status="firing", headers=AUTH):
+    def send(
+        self, fingerprint="abc", labels=TARGET, status="firing", headers=AUTH,
+        starts_at="2026-01-01T00:00:00Z",
+    ):
         return self.app.post("/alerts", headers=headers, json={"alerts": [{
-            "status": status, "startsAt": "2026-01-01T00:00:00Z",
+            "status": status, "startsAt": starts_at,
             "labels": labels.model_dump(), "fingerprint": fingerprint,
         }]})
 
@@ -203,6 +209,139 @@ class IncidentTests(unittest.TestCase):
         self.assertEqual(Runbooks(client, 4).rollback(plan, jobs.append), 3)
         self.assertEqual(jobs, [27])
         self.assertEqual(paths, ["/api/v2/job_templates/4/launch/", "/api/v2/jobs/27/"])
+
+
+    def test_restart_preserves_incident_and_rollback_claim(self):
+        self.cluster.recovered = False
+        first = self.incident(self.send())
+        self.assertEqual(first["status"], "unverified")
+        self.assertEqual(self.cluster.patch_count, 1)
+
+        kube = Kubernetes(self.backend)
+        restarted = IncidentService(
+            Store(self.store.path), kube, Prometheus(self.backend), 1,
+            Runbooks(self.runner), None, 0,
+        )
+        self.cluster.deploy["metadata"]["generation"] = 2
+        self.cluster.deploy["spec"]["template"] = template("web:bad")
+        restarted_app = self.enterContext(TestClient(create_app(restarted, TARGET, "webhook-token")))
+        with patch.object(self, "app", restarted_app):
+            stored = self.app.get(f"/incidents/{first['id']}", headers=AUTH)
+            self.assertEqual(stored.status_code, 200)
+            self.assertEqual(stored.json(), first)
+            self.assertEqual(self.send().json()["incidents"], {first["id"]: "duplicate"})
+            self.assertEqual(self.incident(self.send("new-alert"))["status"], "already_attempted")
+        self.assertEqual(self.cluster.patch_count, 1)
+
+    def test_runner_connection_failure_is_recorded_without_retry(self):
+        attempts = []
+
+        def runner_offline(request):
+            attempts.append(request.url.path)
+            raise httpx.ConnectError("runner unavailable", request=request)
+
+        client = self.enterContext(httpx.Client(
+            base_url="http://runner", transport=httpx.MockTransport(runner_offline),
+        ))
+        self.service.runbooks = Runbooks(client)
+        incident = self.incident(self.send())
+        self.assertEqual(incident["status"], "error")
+        self.assertEqual(incident["detail"]["error"], {"stage": "running rollback", "type": "ConnectError"})
+        self.assertEqual(self.send().json()["incidents"], {incident["id"]: "duplicate"})
+        self.assertEqual(self.incident(self.send("new-alert"))["status"], "already_attempted")
+        self.assertEqual(attempts, ["/runbooks/rollback"])
+
+    def test_alert_that_predates_revision_stays_in_review(self):
+        result = self.incident(self.send(starts_at="2025-12-30T00:00:00Z"))
+        self.assertEqual(result["status"], "review")
+        self.assertEqual(self.cluster.patch_count, 0)
+
+    def test_missing_known_good_revision_stays_in_review(self):
+        self.cluster.revisions = (2,)
+        result = self.incident(self.send())
+        self.assertEqual(result["status"], "review")
+        self.assertEqual(result["detail"]["evidence"]["rollout"]["revisions"], [2])
+        self.assertEqual(self.cluster.patch_count, 0)
+
+    def set_model_suggestion(self, suggestion):
+        def respond(request):
+            diagnosis = {"summary": "Test diagnosis", "evidence": ["rollout"], "suggested_runbook": suggestion}
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(diagnosis)}}]})
+
+        client = self.enterContext(httpx.Client(
+            base_url="https://model/v1/", transport=httpx.MockTransport(respond),
+        ))
+        self.service.model = Model(client, "test")
+
+    def test_model_suggestion_cannot_override_rollback_policy(self):
+        self.cluster.cause = "OOMKilled"
+        self.set_model_suggestion("rollback-deployment")
+        incident = self.incident(self.send())
+        self.assertEqual(incident["status"], "review")
+        self.assertEqual(incident["detail"]["diagnosis"]["suggested_runbook"], "rollback-deployment")
+        self.assertEqual(self.cluster.patch_count, 0)
+
+    def test_model_can_decline_an_eligible_rollback(self):
+        self.set_model_suggestion(None)
+        incident = self.incident(self.send())
+        self.assertEqual(incident["status"], "review")
+        self.assertEqual(incident["detail"]["diagnosis_source"], "model")
+        self.assertIsNone(incident["detail"]["diagnosis"]["suggested_runbook"])
+        self.assertEqual(self.cluster.patch_count, 0)
+
+    def test_ready_deployment_remains_unverified_while_metric_is_positive(self):
+        self.cluster.unavailable_after_patch = 1
+        incident = self.incident(self.send())
+        self.assertEqual(self.cluster.deploy["status"]["readyReplicas"], 1)
+        self.assertEqual(incident["status"], "unverified")
+        self.assertEqual(self.cluster.patch_count, 1)
+
+    def test_newer_generation_is_not_credited_to_rollback(self):
+        runbooks = self.service.runbooks
+        original_rollback = runbooks.rollback
+
+        def rollback_then_new_deploy(plan, record_job):
+            generation = original_rollback(plan, record_job)
+            self.cluster.deploy["metadata"]["generation"] = generation + 1
+            self.cluster.deploy["status"]["observedGeneration"] = generation + 1
+            return generation
+
+        with patch.object(runbooks, "rollback", side_effect=rollback_then_new_deploy):
+            incident = self.incident(self.send())
+        self.assertEqual(incident["status"], "unverified")
+        self.assertEqual(self.cluster.patch_count, 1)
+
+    def test_awx_ignored_rollback_plan_stops_before_polling(self):
+        def awx(request):
+            self.assertEqual(request.method, "POST")
+            return httpx.Response(201, json={"id": 27, "ignored_fields": {"extra_vars": {"rollback_plan": {}}}})
+
+        client = self.enterContext(httpx.Client(
+            base_url="https://awx/", transport=httpx.MockTransport(awx),
+        ))
+        self.service.runbooks = Runbooks(client, 4)
+        incident = self.incident(self.send())
+        self.assertEqual(incident["status"], "error")
+        self.assertEqual(incident["detail"]["awx_job"], 27)
+        self.assertEqual(incident["detail"]["error"], {"stage": "running rollback", "type": "ValueError"})
+
+    def test_awx_failed_job_is_recorded_without_verifying_recovery(self):
+        def awx(request):
+            if request.method == "POST":
+                return httpx.Response(201, json={"id": 27})
+            self.assertEqual(request.url.path, "/api/v2/jobs/27/")
+            return httpx.Response(200, json={"status": "failed"})
+
+        client = self.enterContext(httpx.Client(
+            base_url="https://awx/", transport=httpx.MockTransport(awx),
+        ))
+        self.service.runbooks = Runbooks(client, 4)
+        with patch.object(self.service, "verify", wraps=self.service.verify) as verify:
+            incident = self.incident(self.send())
+            verify.assert_not_called()
+        self.assertEqual(incident["status"], "error")
+        self.assertEqual(incident["detail"]["awx_job"], 27)
+        self.assertEqual(incident["detail"]["error"], {"stage": "running rollback", "type": "ValueError"})
 
 
 class ExecutionEnvironmentTests(unittest.TestCase):
